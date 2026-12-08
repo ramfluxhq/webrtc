@@ -4,6 +4,7 @@ use super::{Resolution, ResolutionRequest};
 use crate::runtime::Runtime;
 use log::{debug, error, trace, warn};
 use rtc::crypto::RTCCryptoProvider;
+use rtc::ice::candidate::CandidateType;
 use rtc::ice::url::{ProtoType, SchemeType, Url as IceUrl};
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::state::RTCIceGatheringState;
@@ -27,6 +28,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
+
+/// Local preference (RFC 8445 §5.1.2.1) of a relay candidate whose server is reached over TCP.
+/// A relay reached over UDP keeps the default, 65535, so when both allocate the UDP one wins,
+/// in the order libwebrtc uses: UDP, then TCP, then TLS.
+const TCP_RELAY_LOCAL_PREFERENCE: u32 = 32767;
 
 /// Identifies a TCP connect across relayer instances: an ICE restart builds a new relayer,
 /// and a connect the old one asked for must not be mistaken for one the new one did.
@@ -568,6 +574,7 @@ impl RTCTurnRelayer {
                             relay_addr,
                             managed_client.local_addr,
                             &managed_client.url,
+                            managed_client.transport,
                         )?,
                     ));
             }
@@ -580,13 +587,27 @@ impl RTCTurnRelayer {
         relay_addr: SocketAddr,
         local_addr: SocketAddr,
         url: &str,
+        transport: TransportProtocol,
     ) -> Result<RTCIceCandidateInit> {
+        const COMPONENT: u16 = 1;
+        // The relayed address is UDP whichever way the server is reached, so the computed
+        // priority is the same for both, and a relay reached over TCP would tie with one
+        // reached over UDP. The way to the server only enters through an explicit priority;
+        // zero keeps the computed one.
+        let priority = if transport == TransportProtocol::TCP {
+            (1 << 24) * u32::from(CandidateType::Relay.preference())
+                + (1 << 8) * TCP_RELAY_LOCAL_PREFERENCE
+                + (256 - u32::from(COMPONENT))
+        } else {
+            0
+        };
         let candidate = CandidateRelayConfig {
             base_config: CandidateConfig {
                 network: "udp".to_owned(),
                 address: relay_addr.ip().to_string(),
                 port: relay_addr.port(),
-                component: 1,
+                component: COMPONENT,
+                priority,
                 ..Default::default()
             },
             rel_addr: local_addr.ip().to_string(),
@@ -935,6 +956,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 relay_addr,
                                 managed_client.local_addr,
                                 &managed_client.url,
+                                managed_client.transport,
                             ));
                             gathered_complete = true;
                         }
@@ -2018,5 +2040,33 @@ mod tests {
             assert_eq!(FourTuple::from(&sent.transport), tcp_tuple());
             assert_eq!(relayer.take_released_tcp_streams(), vec![tcp_tuple()]);
         });
+    }
+
+    /// The relayed address is UDP either way, so without help a relay reached over TCP ties
+    /// with one reached over UDP, and ICE may settle on the slower path when both work.
+    #[test]
+    fn a_relay_reached_over_tcp_ranks_below_one_reached_over_udp() {
+        let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 49200);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41000);
+        let priority_of = |transport| {
+            let init = RTCTurnRelayer::build_local_candidate(
+                relay_addr,
+                local_addr,
+                "turn:127.0.0.1:3478",
+                transport,
+            )
+            .expect("a relay candidate");
+            rtc::ice::candidate::unmarshal_candidate(
+                init.candidate.trim_start_matches("candidate:"),
+            )
+            .expect("the candidate parses")
+            .priority()
+        };
+
+        let over_udp = priority_of(TransportProtocol::UDP);
+        let over_tcp = priority_of(TransportProtocol::TCP);
+        assert_eq!(over_udp, (1 << 8) * 65535 + 255, "UDP keeps the default");
+        assert_eq!(over_tcp, (1 << 8) * TCP_RELAY_LOCAL_PREFERENCE + 255);
+        assert!(over_udp > over_tcp);
     }
 }
